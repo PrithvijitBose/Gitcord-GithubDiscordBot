@@ -863,6 +863,246 @@ class TestInactivityLifecycleExecution:
         assert rec["status"] == "reminded"
         assert rec["reminder_sent_at"] is not None
 
+    def test_verified_contributor_dm_failure_falls_back_to_github_comment(
+        self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
+    ) -> None:
+        """When Discord DM delivery fails for a verified contributor, fall back to GitHub comment and record reminder."""
+        github_reader, github_writer, discord_writer, storage, policy, config = setup_env
+        now = datetime.now(UTC)
+        assigned_at = now - timedelta(days=8)
+
+        storage.track_issue_assignment("Gitcord", 42, "verified_alice", assigned_at)
+        storage.verified_mappings.append(IdentityMapping(discord_user_id="discord_123", github_user="verified_alice"))
+
+        github_reader.list_open_issues.return_value = [
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix memory leak",
+                "assignees": [{"login": "verified_alice"}],
+                "created_at": assigned_at.isoformat(),
+            }
+        ]
+        github_reader.get_issue_comments.return_value = []
+        github_reader.list_pull_requests_for_author.return_value = []
+        discord_writer.send_dm.return_value = False
+        github_writer.create_issue_comment.return_value = True
+
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+        )
+
+        discord_writer.send_dm.assert_called_once()
+        github_writer.create_issue_comment.assert_called_once()
+        call_args = github_writer.create_issue_comment.call_args[0]
+        assert call_args[0] == "AOSSIE-Org"
+        assert call_args[1] == "Gitcord"
+        assert call_args[2] == 42
+        assert "@verified_alice you were assigned to this issue 7 days ago" in call_args[3]
+
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "verified_alice")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] is not None
+
+        expected_dedupe_key = (
+            f"issue_inactivity_checkin:Gitcord:42:verified_alice:{assigned_at.isoformat()}"
+        )
+        assert expected_dedupe_key in storage.notifications_sent
+
+        # Verify deduplication key prevents re-attempting DM or comment on next cycle even if reminder_sent_at was cleared
+        discord_writer.send_dm.reset_mock()
+        github_writer.create_issue_comment.reset_mock()
+        rec["reminder_sent_at"] = None
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+        )
+        discord_writer.send_dm.assert_not_called()
+        github_writer.create_issue_comment.assert_not_called()
+
+    def test_verified_contributor_fallback_comment_connect_timeout_does_not_record_reminder(
+        self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
+    ) -> None:
+        """When fallback comment fails (e.g. ConnectTimeout), no reminder or dedupe key is recorded."""
+        github_reader, github_writer, discord_writer, storage, policy, config = setup_env
+        now = datetime.now(UTC)
+        assigned_at = now - timedelta(days=8)
+
+        storage.track_issue_assignment("Gitcord", 42, "verified_alice", assigned_at)
+        storage.verified_mappings.append(IdentityMapping(discord_user_id="discord_123", github_user="verified_alice"))
+
+        github_reader.list_open_issues.return_value = [
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix memory leak",
+                "assignees": [{"login": "verified_alice"}],
+                "created_at": assigned_at.isoformat(),
+            }
+        ]
+        github_reader.get_issue_comments.return_value = []
+        github_reader.list_pull_requests_for_author.return_value = []
+        discord_writer.send_dm.return_value = False
+        github_writer.create_issue_comment.return_value = False
+
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+        )
+
+        discord_writer.send_dm.assert_called_once()
+        github_writer.create_issue_comment.assert_called_once()
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "verified_alice")
+        assert rec is None or rec.get("reminder_sent_at") is None
+        expected_dedupe_key = (
+            f"issue_inactivity_checkin:Gitcord:42:verified_alice:{assigned_at.isoformat()}"
+        )
+        assert expected_dedupe_key not in storage.notifications_sent
+
+    def test_verified_contributor_dm_failure_escalates_to_unassign(
+        self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
+    ) -> None:
+        """Verified contributor whose check-in fell back to comment is unassigned in Stage 2 after escalate_delta."""
+        github_reader, github_writer, discord_writer, storage, policy, config = setup_env
+        base_time = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+        assigned_at = base_time
+
+        storage.track_issue_assignment("Gitcord", 42, "verified_alice", assigned_at)
+        storage.verified_mappings.append(IdentityMapping(discord_user_id="discord_123", github_user="verified_alice"))
+
+        github_reader.list_open_issues.return_value = [
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix memory leak",
+                "assignees": [{"login": "verified_alice"}],
+                "created_at": assigned_at.isoformat(),
+            }
+        ]
+        github_reader.get_issue_comments.return_value = []
+        github_reader.list_pull_requests_for_author.return_value = []
+        discord_writer.send_dm.return_value = False
+        github_writer.create_issue_comment.return_value = True
+        github_writer.unassign_issue.return_value = True
+
+        # 1. First run at Stage 1 check-in boundary (7 days after assignment): DM fails and comment fallback occurs
+        t_stage1 = assigned_at + timedelta(days=7)
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=t_stage1,
+        )
+
+        discord_writer.send_dm.assert_called_once()
+        github_writer.create_issue_comment.assert_called_once()
+        github_writer.unassign_issue.assert_not_called()
+
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "verified_alice")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] == t_stage1.isoformat()
+
+        # 2. Advance clock to just before escalation boundary (6 days 23 hours after reminder): not unassigned yet
+        discord_writer.send_dm.reset_mock()
+        github_writer.create_issue_comment.reset_mock()
+        t_before_escalate = t_stage1 + timedelta(days=6, hours=23)
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=t_before_escalate,
+        )
+        github_writer.unassign_issue.assert_not_called()
+
+        # 3. Advance clock to at escalation boundary (7 days after reminder): auto-unassigned
+        t_escalate = t_stage1 + timedelta(days=7)
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=t_escalate,
+        )
+        github_writer.unassign_issue.assert_called_once()
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "verified_alice")
+        assert rec is not None
+        assert rec["status"] == "unassigned"
+
+    def test_verified_contributor_dm_failure_dry_run_github_mutations_disabled(
+        self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
+    ) -> None:
+        """When DM fails and GitHub mutations are disabled, audit event is recorded for fallback comment."""
+        github_reader, github_writer, discord_writer, storage, _, config = setup_env
+        policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+        now = datetime.now(UTC)
+        assigned_at = now - timedelta(days=8)
+
+        storage.track_issue_assignment("Gitcord", 42, "verified_alice", assigned_at)
+        storage.verified_mappings.append(IdentityMapping(discord_user_id="discord_123", github_user="verified_alice"))
+
+        github_reader.list_open_issues.return_value = [
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix memory leak",
+                "assignees": [{"login": "verified_alice"}],
+                "created_at": assigned_at.isoformat(),
+            }
+        ]
+        github_reader.get_issue_comments.return_value = []
+        github_reader.list_pull_requests_for_author.return_value = []
+        discord_writer.send_dm.return_value = False
+
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+        )
+
+        discord_writer.send_dm.assert_called_once()
+        github_writer.create_issue_comment.assert_not_called()
+        assert len(storage.audit_events) == 1
+        assert storage.audit_events[0]["event_type"] == "issue_inactivity_checkin_dry_run"
+        assert storage.audit_events[0]["context"]["github_user"] == "verified_alice"
+        assert storage.audit_events[0]["context"]["discord_user_id"] == "discord_123"
+
     def test_unverified_contributor_stage_1_dry_run_records_audit_event_without_comment(
         self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
     ) -> None:
@@ -2884,3 +3124,128 @@ class TestAuditLogged:
             "github_user": "alex",
         }
         assert not _audit_logged(["text", flat], _CHECKIN, "Gitcord", 42, "alex")
+
+
+class TestSqliteInactivityCaseInsensitivity:
+    """SqliteStorage issue inactivity methods match github_user case-insensitively."""
+
+    def test_case_variant_operations_do_not_duplicate_or_miss_records(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        t0 = datetime(2026, 1, 1, tzinfo=UTC)
+        t1 = datetime(2026, 1, 2, tzinfo=UTC)
+        t2 = datetime(2026, 1, 8, tzinfo=UTC)
+        t3 = datetime(2026, 1, 15, tzinfo=UTC)
+
+        # Insert with mixed-case login
+        storage.track_issue_assignment("Gitcord", 42, "AliceDev", assigned_at=t0)
+        # Lookup with different casing finds the same record
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "alicedev")
+        assert rec is not None
+        assert rec["status"] == "assigned"
+
+        # Re-tracking with uppercase does not create a duplicate row
+        storage.track_issue_assignment("Gitcord", 42, "ALICEDEV", assigned_at=t1)
+        assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
+
+        # Activity, reminder, escalation, close, and reset all match regardless of casing
+        storage.update_issue_inactivity_activity("Gitcord", 42, "AliceDev", t1)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "alicedev")
+        assert rec is not None
+        assert rec["last_activity_at"] == t1.isoformat()
+
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "ALICEDEV", t2)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "AliceDev")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] == t2.isoformat()
+
+        storage.record_issue_inactivity_escalation("Gitcord", 42, "alicedev", t3)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "AliceDev")
+        assert rec is not None
+        assert rec["status"] == "unassigned"
+
+        # Reset after closed status matches existing row and does not duplicate
+        storage.reset_issue_inactivity_tracking("Gitcord", 42, "AliceDev", assigned_at=t3)
+        active = storage.list_active_issue_inactivity_trackers("Gitcord")
+        assert len(active) == 1
+        assert active[0]["status"] == "assigned"
+
+        storage.close_issue_inactivity_tracking("Gitcord", 42, "ALICEDEV", status="resolved")
+        assert storage.list_active_issue_inactivity_trackers("Gitcord") == []
+
+    def test_preexisting_mixed_case_row_is_found_and_updated(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        t0 = datetime(2026, 1, 1, tzinfo=UTC)
+        t1 = datetime(2026, 1, 5, tzinfo=UTC)
+
+        # Simulate a legacy mixed-case row already present in DB
+        with storage._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                """,
+                ("Gitcord", 99, "LegacyUser", t0.isoformat(), t0.isoformat(), t0.isoformat()),
+            )
+
+        storage.record_issue_inactivity_reminder("Gitcord", 99, "legacyuser", t1)
+        rec = storage.get_issue_inactivity_record("Gitcord", 99, "LEGACYUSER")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] == t1.isoformat()
+
+        # Re-tracking does not create a second row
+        storage.track_issue_assignment("Gitcord", 99, "legacyuser", assigned_at=t1)
+        assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
+
+    def test_legacy_duplicate_rows_select_canonical_lifecycle_consistently(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        jan1 = datetime(2026, 1, 1, tzinfo=UTC)
+        jan10 = datetime(2026, 1, 10, tzinfo=UTC)
+        jan15 = datetime(2026, 1, 15, tzinfo=UTC)
+        jan20 = datetime(2026, 1, 20, tzinfo=UTC)
+
+        # Case 1: older active AliceDev + newer terminal alicedev -> tracks/resets newer terminal row
+        with storage._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                """,
+                ("Gitcord", 7, "AliceDev", jan1.isoformat(), jan1.isoformat(), jan1.isoformat()),
+            )
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'resolved')
+                """,
+                ("Gitcord", 7, "alicedev", jan10.isoformat(), jan10.isoformat(), jan10.isoformat()),
+            )
+
+        storage.track_issue_assignment("Gitcord", 7, "alicedev", assigned_at=jan15)
+        rec = storage.get_issue_inactivity_record("Gitcord", 7, "AliceDev")
+        assert rec is not None
+        assert rec["github_user"] == "alicedev"
+        assert rec["status"] == "assigned"
+        assert rec["assigned_at"] == jan15.isoformat()
+
+        # Case 2: reminder update preserves canonical row's activity clock without switching to older row
+        storage.update_issue_inactivity_activity("Gitcord", 7, "alicedev", jan15)
+        storage.record_issue_inactivity_reminder("Gitcord", 7, "AliceDev", jan20)
+        rec_after = storage.get_issue_inactivity_record("Gitcord", 7, "alicedev")
+        assert rec_after is not None
+        assert rec_after["github_user"] == "alicedev"
+        assert rec_after["status"] == "reminded"
+        assert rec_after["last_activity_at"] == jan15.isoformat()

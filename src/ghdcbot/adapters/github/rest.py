@@ -896,13 +896,20 @@ class GitHubRestAdapter:
 
         Uses a single non-retrying POST: retries after an accepted-but-unread
         response would duplicate comments. Timeouts are treated as success so
-        callers keep their SQLite dedupe claim for uncertain outcomes.
+        callers keep their SQLite dedupe claim for uncertain outcomes, except
+        ConnectTimeout which indicates the request was not sent.
         """
         path = f"/repos/{owner}/{repo}/issues/{issue_number}/comments"
         try:
             self._increment_sync_request_count()
             response = self._client.post(path, json={"body": body})
         except httpx.TimeoutException as exc:
+            if isinstance(exc, httpx.ConnectTimeout):
+                self._logger.warning(
+                    "GitHub create comment connect timed out (not sent)",
+                    extra={"path": path, "error": str(exc)},
+                )
+                return False
             # GitHub may have accepted the comment; do not retry or report failure.
             self._logger.warning(
                 "GitHub create comment timed out (outcome uncertain; treating as success)",
@@ -1432,17 +1439,21 @@ class GitHubRestAdapter:
                 if created_at and created_at >= since:
                     pr_author = pr.get("user") or {}
                     pr_author_login = pr_author.get("login") or "<deleted>"
+                    linked_issue_numbers = _extract_linked_issue_numbers(pr.get("body") or "")
+                    pr_opened_payload: dict = {
+                        "pr_number": pr["number"],
+                        "title": pr.get("title"),
+                        "created_at": pr.get("created_at"),
+                    }
+                    if linked_issue_numbers:
+                        pr_opened_payload["linked_issue_numbers"] = linked_issue_numbers
                     pr_events.append(
                         ContributionEvent(
                             github_user=pr_author_login,
                             event_type="pr_opened",
                             repo=repo,
                             created_at=created_at,
-                            payload={
-                                "pr_number": pr["number"],
-                                "title": pr.get("title"),
-                                "created_at": pr.get("created_at"),
-                            },
+                            payload=pr_opened_payload,
                         )
                     )
                     pr_opened_count += 1
@@ -2792,13 +2803,15 @@ def _apply_repo_filter(
         return []
 
     names = {name.strip() for name in repo_filter.names}
-    repo_names = {repo["name"] for repo in repos}
+    # GitHub repository names are case-insensitive, so match them the same way
+    # as is_repo_allowed does (e.g. "gitcord" in the config matches "Gitcord").
+    names_lower = {name.lower() for name in names}
     if repo_filter.mode == "allow":
-        allowed = [repo for repo in repos if repo["name"] in names]
-        skipped = sorted(repo_names - names)
+        allowed = [repo for repo in repos if repo["name"].lower() in names_lower]
     else:
-        allowed = [repo for repo in repos if repo["name"] not in names]
-        skipped = sorted(repo_names & names)
+        allowed = [repo for repo in repos if repo["name"].lower() not in names_lower]
+    allowed_names = {repo["name"] for repo in allowed}
+    skipped = sorted(repo["name"] for repo in repos if repo["name"] not in allowed_names)
 
     logger.info(
         "Applied repo filter",
