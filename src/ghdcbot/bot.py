@@ -17,6 +17,7 @@ from ghdcbot.adapters.github.identity import GitHubIdentityReader
 from ghdcbot.config.access import cfg_get
 from ghdcbot.config.loader import load_config
 from ghdcbot.core.errors import ConfigError
+from ghdcbot.core.modes import MutationPolicy, RunMode, mutation_skip_reason
 from ghdcbot.discord_command_permissions import (
     format_slash_command_permission_denied,
     permission_rule_name,
@@ -64,9 +65,11 @@ from ghdcbot.engine.open_prs import (
     list_open_prs_for_author,
 )
 from ghdcbot.engine.pr_context import (
+    MAX_PR_PREVIEW_URLS,
+    PRPreviewRateLimiter,
     build_pr_embed,
     fetch_pr_context,
-    parse_pr_url,
+    parse_pr_urls,
 )
 from ghdcbot.engine.pr_list import (
     clamp_pr_list_args,
@@ -88,6 +91,12 @@ from ghdcbot.engine.repo_health import (
     compute_repo_health,
     format_repo_health_embed,
 )
+from ghdcbot.engine.availability import (
+    format_ooo_status_message,
+    parse_ooo_duration,
+    sanitize_ooo_reason,
+)
+from ghdcbot.engine.review_queue import build_review_queue_embed
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
     HELP_LINK_COMMAND_NAME,
@@ -113,6 +122,7 @@ SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
 SLASH_CMD_REPO_HEALTH = "repo-health"
+SLASH_CMD_OOO = "ooo"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -239,6 +249,23 @@ def build_identity_verification_embed(claim: LinkClaim, *, profile_settings_url:
     embed.add_field(name="Expires At (UTC)", value=claim.expires_at.isoformat(), inline=False)
     return embed
 
+
+def _github_mutation_policy(config: Any) -> MutationPolicy:
+    raw_mode = getattr(getattr(config, "runtime", None), "mode", RunMode.DRY_RUN)
+    mode = raw_mode if isinstance(raw_mode, RunMode) else RunMode(str(raw_mode))
+    return MutationPolicy(
+        mode=mode,
+        github_write_allowed=bool(getattr(getattr(config.github, "permissions", None), "write", False)),
+        discord_write_allowed=bool(getattr(getattr(config.discord, "permissions", None), "write", False)),
+    )
+
+
+def _github_mode_blocked_message(policy: MutationPolicy) -> str | None:
+    if mutation_skip_reason(policy, policy.allow_github_mutations) and policy.mode != RunMode.ACTIVE:
+        return f"ℹ️ Bot is in {policy.mode.value} mode, no GitHub changes were made."
+    return None
+
+
 class IssueAssignmentView(discord.ui.View):
     """View to confirm or cancel issue assignment."""
 
@@ -253,6 +280,7 @@ class IssueAssignmentView(discord.ui.View):
         discord_ids: list[str],
         initial_github_assignees: list[str],
         requester_id: int,
+        policy: MutationPolicy | None = None,
         timeout: float = 300.0,
     ) -> None:
         super().__init__(timeout=timeout)
@@ -264,6 +292,9 @@ class IssueAssignmentView(discord.ui.View):
         self.discord_ids = discord_ids
         self.initial_github_assignees = initial_github_assignees
         self.requester_id = requester_id
+        self.policy = policy or MutationPolicy(
+            mode=RunMode.DRY_RUN, github_write_allowed=False, discord_write_allowed=False
+        )
         self._is_completed = False
 
         confirm_btn = discord.ui.Button(label="Confirm Assignment", style=discord.ButtonStyle.success)
@@ -294,6 +325,18 @@ class IssueAssignmentView(discord.ui.View):
         self._is_completed = True
         await interaction.response.defer(ephemeral=True)
         self._disable()
+
+        mode_msg = _github_mode_blocked_message(self.policy)
+        if mode_msg:
+            await interaction.edit_original_response(content=mode_msg, embed=None, view=self)
+            return
+        if mutation_skip_reason(self.policy, self.policy.allow_github_mutations):
+            await interaction.edit_original_response(
+                content="❌ GitHub write permissions are not enabled. Ask an admin to set `github.permissions.write: true` in config.",
+                embed=None,
+                view=self,
+            )
+            return
         
         # Refetch issue to prevent TOCTOU race conditions
         try:
@@ -319,23 +362,39 @@ class IssueAssignmentView(discord.ui.View):
             return
         
         from ghdcbot.engine.issue_assignment import resolve_discord_to_github
-        fresh_github_assignees = []
-        for d_id, initial_gh in zip(self.discord_ids, self.initial_github_assignees):
-            gh = resolve_discord_to_github(self.storage, d_id)
-            if not gh or gh != initial_gh:
-                await interaction.edit_original_response(content="❌ A selected user's GitHub mapping changed or was removed before confirmation.", embed=None, view=self)
-                return
-            fresh_github_assignees.append(gh)
+
+        def _resolve_fresh_assignees() -> list[str] | None:
+            resolved: list[str] = []
+            for d_id, initial_gh in zip(self.discord_ids, self.initial_github_assignees):
+                gh = resolve_discord_to_github(self.storage, d_id)
+                if not gh or gh != initial_gh:
+                    return None
+                resolved.append(gh)
+            return resolved
+
+        fresh_github_assignees = await asyncio.to_thread(_resolve_fresh_assignees)
+        if fresh_github_assignees is None:
+            await interaction.edit_original_response(
+                content=(
+                    "❌ A selected user's GitHub mapping changed or was removed "
+                    "before confirmation."
+                ),
+                embed=None,
+                view=self,
+            )
+            return
         
         success_list = []
+        success_discord_ids = []
         fail_list = []
-        for assignee in fresh_github_assignees:
+        for d_id, assignee in zip(self.discord_ids, fresh_github_assignees):
             try:
                 res = await asyncio.to_thread(
                     self.github_adapter.assign_issue, self.owner, self.repo, self.issue_number, assignee
                 )
                 if res:
                     success_list.append(assignee)
+                    success_discord_ids.append(d_id)
                 else:
                     fail_list.append(assignee)
             except Exception as e:
@@ -345,6 +404,23 @@ class IssueAssignmentView(discord.ui.View):
         msgs = []
         if success_list:
             msgs.append(f"✅ Assigned: {', '.join(success_list)}")
+            append_audit = getattr(self.storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    append_audit({
+                        "event_type": "issue_assigned",
+                        "actor_type": "discord_user",
+                        "actor_id": str(interaction.user.id),
+                        "context": {
+                            "owner": self.owner,
+                            "repo": self.repo,
+                            "issue_number": self.issue_number,
+                            "assignees": success_list,
+                            "discord_ids": success_discord_ids,
+                        },
+                    })
+                except Exception as exc:
+                    logger.error("Failed to append audit event for issue assignment", exc_info=exc)
         if fail_list:
             msgs.append(f"❌ Failed to assign: {', '.join(fail_list)}")
             
@@ -440,7 +516,7 @@ class IdentityVerificationView(discord.ui.View):
         await self._lock_verification_ui(interaction)
 
         try:
-            github_user = self._pending_github_user(clicker_id)
+            github_user = await asyncio.to_thread(self._pending_github_user, clicker_id)
             ok, location = await asyncio.to_thread(
                 self.service.verify_claim, clicker_id, github_user
             )
@@ -468,13 +544,27 @@ class IdentityVerificationView(discord.ui.View):
             return
 
         await self._unlock_verification_ui(interaction)
-        await interaction.followup.send(
-            (
+        if location == "user-not-found":
+            failure_msg = (
+                f"❌ GitHub user **{github_user}** was not found.\n\n"
+                "Please check the username and run `/link` again if needed."
+            )
+        elif location == "rate-limited":
+            failure_msg = (
+                "❌ GitHub is rate-limiting verification requests right now.\n\n"
+                "Please wait a few minutes and try again."
+            )
+        elif location == "unavailable":
+            failure_msg = (
+                "❌ Could not reach GitHub to complete verification.\n\n"
+                "Please try again shortly."
+            )
+        else:
+            failure_msg = (
                 "❌ Verification code not found.\n\n"
                 "Please ensure the code is present in your GitHub bio or public gist and try again."
-            ),
-            ephemeral=True,
-        )
+            )
+        await interaction.followup.send(failure_msg, ephemeral=True)
 
     async def cancel_verification(self, interaction: discord.Interaction) -> None:
         if str(interaction.user.id) != self.discord_user_id:
@@ -737,6 +827,32 @@ def unassigned_open_issue_autocomplete_entries(
     return entries
 
 
+async def _deliver_sync_status(
+    interaction: discord.Interaction,
+    status_msg: Any,
+    text: str,
+    *,
+    log: logging.Logger,
+) -> None:
+    """Update the /sync progress message, handling expired (>15m) webhook tokens."""
+    if status_msg is not None:
+        try:
+            await status_msg.edit(content=text)
+            return
+        except discord.HTTPException as edit_exc:
+            log.debug(
+                "Could not edit /sync status message; trying followup: %s",
+                edit_exc,
+            )
+    try:
+        await interaction.followup.send(text, ephemeral=True)
+    except discord.HTTPException as followup_exc:
+        log.warning(
+            "Failed to deliver /sync status (interaction token may have expired): %s",
+            followup_exc,
+        )
+
+
 def run_bot(config_path: str) -> None:
     """Run the Discord bot with /link, /verify-link, /help-link, /profile, and /summary."""
     config = load_config(config_path)
@@ -805,6 +921,7 @@ def run_bot(config_path: str) -> None:
     client = discord.Client(intents=intents)
     tree = app_commands.CommandTree(client)
     guild_id = int(config.discord.guild_id)
+    sync_lock = asyncio.Lock()
 
     @tree.command(
         name="link",
@@ -877,16 +994,30 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
         else:
+            display_login = github_username.removeprefix("@")
             if location == "expired":
-                await interaction.followup.send(
-                    "Verification code expired. Run `/link` again to get a new code.",
-                    ephemeral=True,
+                msg = "Verification code expired. Run `/link` again to get a new code."
+            elif location == "user-not-found":
+                msg = (
+                    f"GitHub user **{display_login}** was not found. "
+                    "Check the username and run `/link` again if needed."
+                )
+            elif location == "rate-limited":
+                msg = (
+                    "GitHub is rate-limiting verification requests right now. "
+                    "Please wait a few minutes and run `/verify-link` again."
+                )
+            elif location == "unavailable":
+                msg = (
+                    "Could not reach GitHub to complete verification right now. "
+                    "Please try `/verify-link` again shortly."
                 )
             else:
-                await interaction.followup.send(
-                    "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
-                    ephemeral=True,
+                msg = (
+                    "Code not found yet. Add the code to your GitHub bio or a public gist, "
+                    "then run `/verify-link` again."
                 )
+            await interaction.followup.send(msg, ephemeral=True)
 
     @tree.command(
         name="profile",
@@ -911,7 +1042,11 @@ def run_bot(config_path: str) -> None:
         max_age_days = None
         if getattr(config, "identity", None) is not None:
             max_age_days = getattr(config.identity, "verified_max_age_days", None)
-        status = get_status(discord_user_id, max_age_days=max_age_days) if callable(get_status) else {}
+        status = (
+            await asyncio.to_thread(get_status, discord_user_id, max_age_days=max_age_days)
+            if callable(get_status)
+            else {}
+        )
 
         github_user = status.get("github_user")
         st = status.get("status") or "not_linked"
@@ -1084,32 +1219,44 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
                 return
-            links = get_links(discord_user_id)
-            verified_row = next((r for r in links if int(r.get("verified") or 0) == 1), None)
-            if not verified_row:
+
+            def _load_self_summary_identity() -> tuple[str | None, str]:
+                links = get_links(discord_user_id)
+                verified_row = next((r for r in links if int(r.get("verified") or 0) == 1), None)
+                if not verified_row:
+                    return None, ""
+                gh_user = verified_row.get("github_user", "")
+                if not gh_user:
+                    return "", ""
+                warning = ""
+                for line in _identity_status_lines(
+                    storage,
+                    config,
+                    discord_user_id,
+                    viewing_self=True,
+                    stale_action="Use `/verify-link` to refresh it.",
+                ):
+                    if line.startswith("⚠️"):
+                        warning = f"\n\n{line}"
+                        break
+                return gh_user, warning
+
+            github_user, stale_warning = await asyncio.to_thread(_load_self_summary_identity)
+            if github_user is None:
                 await interaction.followup.send(
                     "Link your account with `/link` and `/verify-link` to see your summary.",
                     ephemeral=True,
                 )
                 return
-            github_user = verified_row.get("github_user", "")
             if not github_user:
                 await interaction.followup.send("Linked user unknown.", ephemeral=True)
                 return
-            for line in _identity_status_lines(
-                storage,
-                config,
-                discord_user_id,
-                viewing_self=True,
-                stale_action="Use `/verify-link` to refresh it.",
-            ):
-                if line.startswith("⚠️"):
-                    stale_warning = f"\n\n{line}"
-                    break
             rank_subject = "you're"
         else:
             assert contributor is not None
-            github_user = resolve_discord_to_github(storage, str(contributor.id))
+            github_user = await asyncio.to_thread(
+                resolve_discord_to_github, storage, str(contributor.id)
+            )
             if not github_user:
                 await interaction.followup.send(
                     (
@@ -1142,7 +1289,7 @@ def run_bot(config_path: str) -> None:
         if getattr(config, "identity", None) is not None:
             cooldown = getattr(config.identity, "unlink_cooldown_hours", 24)
         try:
-            service.unlink(discord_user_id, cooldown)
+            await asyncio.to_thread(service.unlink, discord_user_id, cooldown)
             await interaction.followup.send(
                 "Identity unlinked. You can use `/link` again to relink.",
                 ephemeral=True,
@@ -1163,7 +1310,7 @@ def run_bot(config_path: str) -> None:
         await interaction.response.defer(ephemeral=True)
 
         target = interaction.user if contributor is None else contributor
-        github_user = resolve_discord_to_github(storage, str(target.id))
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
@@ -1242,7 +1389,7 @@ def run_bot(config_path: str) -> None:
                 "contributor_id": str(target.id),
             },
         )
-        github_user = resolve_discord_to_github(storage, str(target.id))
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
@@ -1335,6 +1482,153 @@ def run_bot(config_path: str) -> None:
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
+        name="reviews",
+        description="View pull requests currently awaiting review (read-only)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        contributor="Discord member whose pending review queue to view (defaults to yourself)",
+        repo="Repository name (optional; omit for all configured repos)",
+        page="Page number to view (optional, default 1)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def reviews_cmd(
+        interaction: discord.Interaction,
+        contributor: discord.Member | None = None,
+        repo: str | None = None,
+        page: app_commands.Range[int, 1, None] = 1,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        if (
+            contributor is not None
+            and contributor.id != interaction.user.id
+            and not slash_command_allowed(interaction, config, "reviews", allow_all_by_default=False)
+        ):
+            await interaction.followup.send(
+                format_slash_command_permission_denied(config, "reviews"),
+                ephemeral=True,
+            )
+            return
+
+        target_member = contributor if contributor is not None else interaction.user
+        github_user = await asyncio.to_thread(
+            resolve_discord_to_github, storage, str(target_member.id)
+        )
+        if not github_user:
+            if contributor is None:
+                msg = "❌ You have not verified your GitHub identity. Use `/link` and `/verify-link` first."
+            else:
+                msg = f"❌ {contributor.mention} has not verified their GitHub identity. Use `/link` and `/verify-link` first."
+            await interaction.followup.send(msg, ephemeral=True)
+            return
+
+        repo_name = (repo or "").strip() or None
+        if repo_name:
+            repo_filter = getattr(getattr(config, "github", None), "repos", None)
+            if not is_repo_allowed(repo_filter, repo_name):
+                await interaction.followup.send(
+                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
+        page_num = int(page) if page is not None else 1
+        logger.info(
+            "/reviews requested",
+            extra={
+                "github_user": github_user,
+                "discord_user_id": str(target_member.id),
+                "repo": repo_name,
+                "page": page_num,
+            },
+        )
+
+        try:
+            list_reviews = getattr(github_adapter, "list_review_requests_for_user", None)
+            if not callable(list_reviews):
+                await interaction.followup.send(
+                    "❌ This GitHub adapter cannot list review requests.",
+                    ephemeral=True,
+                )
+                return
+            from contextlib import nullcontext
+
+            deadline_fn = getattr(github_adapter, "request_deadline", None)
+
+            def _call_with_deadline(fn, *args, **kwargs):
+                ctx = deadline_fn(120.0) if callable(deadline_fn) else nullcontext()
+                with ctx:
+                    return fn(*args, **kwargs)
+
+            try:
+                review_prs = await asyncio.wait_for(
+                    asyncio.to_thread(_call_with_deadline, list_reviews, github_user, repo=repo_name),
+                    timeout=125.0,
+                )
+            except TypeError:
+                from ghdcbot.adapters.github.rest import ReviewRequestList
+
+                unscoped = await asyncio.wait_for(
+                    asyncio.to_thread(_call_with_deadline, list_reviews, github_user),
+                    timeout=125.0,
+                )
+                filtered = (
+                    filter_prs_by_repo(unscoped, repo_name) if repo_name else list(unscoped)
+                )
+                review_prs = ReviewRequestList(
+                    filtered,
+                    incomplete=bool(getattr(unscoped, "incomplete", False)),
+                )
+        except Exception:
+            logger.exception(
+                "Failed to list review requests for /reviews",
+                extra={
+                    "github_user": github_user,
+                    "discord_user_id": str(target_member.id),
+                    "repo": repo_name,
+                },
+            )
+            await interaction.followup.send(
+                "❌ Error fetching review requests. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        current_repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        if current_repo_filter is not None:
+            filtered_rows = [
+                row for row in review_prs if is_repo_allowed(current_repo_filter, str(row.get("repo") or ""))
+            ]
+        else:
+            filtered_rows = list(review_prs)
+
+        incomplete = getattr(review_prs, "incomplete", False)
+        raw_api_base = getattr(getattr(config, "github", None), "api_base", None)
+        embed_dict = build_review_queue_embed(
+            reviews=filtered_rows,
+            github_user=github_user,
+            target_mention=target_member.mention,
+            org=config.github.org,
+            page=page_num,
+            incomplete=incomplete,
+            api_base=str(raw_api_base) if raw_api_base is not None else None,
+        )
+        embed = discord.Embed.from_dict(embed_dict)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @reviews_cmd.autocomplete("repo")
+    async def reviews_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        configured_repos = [
+            r for r in get_configured_repo_names(config) if is_repo_allowed(repo_filter, r)
+        ]
+        suggestions = filter_repo_suggestions(configured_repos, current)
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
         name="issue",
         description="List recent open issues in the project channel or specified repository (excluding PRs)",
         guild=discord.Object(id=guild_id),
@@ -1357,11 +1651,16 @@ def run_bot(config_path: str) -> None:
 
         channel_id = interaction.channel_id
         channel_name = getattr(interaction.channel, "name", None)
+        parent_channel_id = getattr(interaction.channel, "parent_id", None)
+        parent_channel = getattr(interaction.channel, "parent", None)
+        parent_channel_name = getattr(parent_channel, "name", None)
         resolved_repo, error_msg = resolve_repo_for_issue(
             config=config,
             channel_id=channel_id,
             channel_name=channel_name,
             repo=repo,
+            parent_channel_id=parent_channel_id,
+            parent_channel_name=parent_channel_name,
         )
         if error_msg or not resolved_repo:
             await interaction.followup.send(
@@ -1423,7 +1722,8 @@ def run_bot(config_path: str) -> None:
             return
 
         issues = filter_open_issues(raw_issues, limit=effective_limit)
-        messages = format_issue_list_messages(
+        messages = await asyncio.to_thread(
+            format_issue_list_messages,
             issues=issues,
             org=config.github.org,
             repo=resolved_repo,
@@ -1461,21 +1761,26 @@ def run_bot(config_path: str) -> None:
     async def who_is_cmd(interaction: discord.Interaction, github_username: str) -> None:
         await interaction.response.defer(ephemeral=True)
         github_username = github_username.strip().removeprefix("@").strip()
-        # Pass storage into the standalone resolve_github_to_discord helper function
-        discord_user_id = resolve_github_to_discord(storage, github_username)
-        if discord_user_id:
+        max_age_days = None
+        if getattr(config, "identity", None) is not None:
+            max_age_days = getattr(config.identity, "verified_max_age_days", None)
+
+        def _lookup_who_is() -> tuple[str | None, dict[str, Any]]:
+            # Pass storage into the standalone resolve_github_to_discord helper function
+            d_id = resolve_github_to_discord(storage, github_username)
+            if not d_id:
+                return None, {}
             get_status = getattr(storage, "get_identity_status", None)
-            max_age_days = None
-            if getattr(config, "identity", None) is not None:
-                max_age_days = getattr(config.identity, "verified_max_age_days", None)
-            
-            status_info = {}
+            info: dict[str, Any] = {}
             if callable(get_status):
                 try:
-                    status_info = get_status(discord_user_id, max_age_days=max_age_days) or {}
+                    info = get_status(d_id, max_age_days=max_age_days) or {}
                 except Exception:
-                    status_info = {}
-            
+                    info = {}
+            return d_id, info
+
+        discord_user_id, status_info = await asyncio.to_thread(_lookup_who_is)
+        if discord_user_id:
             is_stale = status_info.get("is_stale", True) if status_info else True
             status_badge = "✅ Verified" if not is_stale else "⚠️ Verification may be outdated"
             await interaction.followup.send(
@@ -1621,68 +1926,121 @@ def run_bot(config_path: str) -> None:
             getattr(member, "name", "?"),
         )
 
+    pr_preview_rate_limiter = PRPreviewRateLimiter()
+
     @client.event
     async def on_message(message: discord.Message) -> None:
         """Handle passive PR URL detection in configured channels."""
-        # Ignore bot messages
-        if message.author.bot:
+        # Ignore bot messages and DMs / other guilds
+        if getattr(message.author, "bot", False):
             return
-        
+        msg_guild = getattr(message, "guild", None)
+        if msg_guild is None or str(msg_guild.id) != str(guild_id):
+            return
+
         # Check if passive detection is enabled
         pr_preview_channels = getattr(config.discord, "pr_preview_channels", None)
         if not pr_preview_channels:
             return
-        
+
         # Check if message is in a configured channel
         channel_name = message.channel.name if hasattr(message.channel, "name") else None
         if channel_name not in pr_preview_channels:
             return
-        
-        # Look for PR URLs in message content
+
+        # Extract capped, validated PR URLs scoped to configured org and repo filter
         content = message.content or ""
-        parsed = parse_pr_url(content)
-        if not parsed:
+        configured_org = (getattr(config.github, "org", "") or "").strip().lower()
+        repo_filter = getattr(config.github, "repos", None)
+        candidates = [
+            (owner, repo, pr_number)
+            for owner, repo, pr_number in parse_pr_urls(content, limit=len(content))
+            if configured_org
+            and owner.lower() == configured_org
+            and is_repo_allowed(repo_filter, repo)
+        ][:MAX_PR_PREVIEW_URLS]
+        if not candidates:
             return
-        
-        owner, repo, pr_number = parsed
-        
-        # Fetch and send PR preview
-        try:
-            pr, reviews, ci_status, last_commit_time = await asyncio.to_thread(
-                fetch_pr_context, github_adapter, owner, repo, pr_number
+
+        # Per-(channel, user) cooldown to prevent spam and API quota exhaustion
+        channel_key = str(getattr(message.channel, "id", channel_name or ""))
+        user_key = str(getattr(message.author, "id", ""))
+        if not pr_preview_rate_limiter.allow(channel_key, user_key):
+            return
+
+        for owner, repo, pr_number in candidates:
+            # Skip private repos before sending anything to Discord
+            get_repo = getattr(github_adapter, "get_repository", None)
+            if callable(get_repo):
+                try:
+                    repo_meta = await asyncio.to_thread(get_repo, owner, repo)
+                    if isinstance(repo_meta, dict) and repo_meta.get("private") is True:
+                        continue
+                except Exception:
+                    logger.debug(
+                        "Skipping passive PR preview: repo visibility check failed",
+                        extra={"owner": owner, "repo": repo},
+                    )
+                    continue
+
+            # Fetch and send PR preview
+            try:
+                pr, reviews, ci_status, last_commit_time = await asyncio.to_thread(
+                    fetch_pr_context, github_adapter, owner, repo, pr_number
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to fetch PR context from message",
+                    extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                )
+                continue
+
+            if not pr:
+                continue
+
+            base_repo = (pr.get("base") or {}).get("repo") or {}
+            if pr.get("private") is True or base_repo.get("private") is True:
+                continue
+
+            # Get Discord mention if author is linked (offload sync SQLite read)
+            author_github = (pr.get("user") or {}).get("login", "")
+            discord_mention = None
+            if author_github:
+                try:
+                    discord_id = await asyncio.to_thread(
+                        resolve_github_to_discord, storage, author_github
+                    )
+                    if discord_id:
+                        discord_mention = f"<@{discord_id}>"
+                except Exception:
+                    logger.debug(
+                        "Failed to resolve Discord mention for passive PR preview",
+                        extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                    )
+
+            # Build and send embed with mentions disabled
+            embed_dict = build_pr_embed(
+                pr=pr,
+                owner=owner,
+                repo=repo,
+                reviews=reviews,
+                ci_status=ci_status,
+                last_commit_time=last_commit_time,
+                discord_mention=discord_mention,
             )
-        except Exception:
-            logger.exception(
-                "Failed to fetch PR context from message",
-                extra={"owner": owner, "repo": repo, "pr_number": pr_number},
-            )
-            return
-        
-        if not pr:
-            # Silently fail for passive detection
-            return
-        
-        # Get Discord mention if author is linked
-        author_github = pr.get("user", {}).get("login", "")
-        discord_mention = None
-        if author_github:
-            discord_id = resolve_github_to_discord(storage, author_github)
-            if discord_id:
-                discord_mention = f"<@{discord_id}>"
-        
-        # Build and send embed
-        embed_dict = build_pr_embed(
-            pr=pr,
-            owner=owner,
-            repo=repo,
-            reviews=reviews,
-            ci_status=ci_status,
-            last_commit_time=last_commit_time,
-            discord_mention=discord_mention,
-        )
-        
-        embed = discord.Embed.from_dict(embed_dict)
-        await message.channel.send(embed=embed)
+
+            embed = discord.Embed.from_dict(embed_dict)
+            try:
+                await message.channel.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to send passive PR preview embed",
+                    extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                )
+                continue
 
     @tree.command(
         name="pr-status",
@@ -1815,74 +2173,100 @@ def run_bot(config_path: str) -> None:
     async def sync_cmd(interaction: discord.Interaction) -> None:
         """Manually trigger run-once to sync GitHub events and send notifications."""
         await interaction.response.defer(ephemeral=True)
+        if sync_lock.locked():
+            await _deliver_sync_status(
+                interaction,
+                None,
+                "⏳ A sync is already in progress. Please wait for it to finish.",
+                log=logger,
+            )
+            return
 
-        status_msg = None
-        try:
-            # Build orchestrator and run once
-            from ghdcbot.engine.orchestrator import Orchestrator
+        async with sync_lock:
+            status_msg = None
+            orchestrator = None
+            try:
+                # Build orchestrator and run once
+                from ghdcbot.engine.orchestrator import Orchestrator
 
-            github_adapter_for_sync = build_adapter(
-                config.runtime.github_adapter,
-                token=github_token,
-                org=config.github.org,
-                api_base=str(config.github.api_base),
-            )
-            discord_reader_for_sync = build_adapter(
-                config.runtime.discord_adapter,
-                token=config.discord.token,
-                guild_id=config.discord.guild_id,
-            )
-            github_writer_for_sync = build_adapter(
-                config.runtime.github_adapter,
-                token=github_token,
-                org=config.github.org,
-                api_base=str(config.github.api_base),
-            )
-            discord_writer_for_sync = build_adapter(
-                config.runtime.discord_adapter,
-                token=config.discord.token,
-                guild_id=config.discord.guild_id,
-            )
+                github_adapter_for_sync = build_adapter(
+                    config.runtime.github_adapter,
+                    token=github_token,
+                    org=config.github.org,
+                    api_base=str(config.github.api_base),
+                )
+                discord_reader_for_sync = build_adapter(
+                    config.runtime.discord_adapter,
+                    token=config.discord.token,
+                    guild_id=config.discord.guild_id,
+                )
+                github_writer_for_sync = build_adapter(
+                    config.runtime.github_adapter,
+                    token=github_token,
+                    org=config.github.org,
+                    api_base=str(config.github.api_base),
+                )
+                discord_writer_for_sync = build_adapter(
+                    config.runtime.discord_adapter,
+                    token=config.discord.token,
+                    guild_id=config.discord.guild_id,
+                )
 
-            orchestrator = Orchestrator(
-                github_reader=github_adapter_for_sync,
-                github_writer=github_writer_for_sync,
-                discord_reader=discord_reader_for_sync,
-                discord_writer=discord_writer_for_sync,
-                storage=storage,
-                config=config,
-            )
+                orchestrator = Orchestrator(
+                    github_reader=github_adapter_for_sync,
+                    github_writer=github_writer_for_sync,
+                    discord_reader=discord_reader_for_sync,
+                    discord_writer=discord_writer_for_sync,
+                    storage=storage,
+                    config=config,
+                )
 
-            status_msg = await interaction.followup.send(
-                "🔄 Syncing GitHub events and sending notifications...",
-                ephemeral=True,
-                wait=True,
-            )
+                status_msg = await interaction.followup.send(
+                    "🔄 Syncing GitHub events and sending notifications...",
+                    ephemeral=True,
+                    wait=True,
+                )
 
-            # run_once() is synchronous and can take many minutes for large orgs; running it on the
-            # event loop blocks Discord heartbeats and delays other slash commands (they then hit
-            # "application did not respond"). Run it in a worker thread instead.
-            def _run_sync_and_close() -> None:
-                try:
-                    orchestrator.run_once()
-                finally:
+                # run_once() is synchronous and can take many minutes for large orgs; running it on
+                # the event loop blocks Discord heartbeats and delays other slash commands (they
+                # then hit "application did not respond"). Run it in a worker thread instead.
+                active_orchestrator = orchestrator
+                orchestrator = None
+
+                def _run_sync_and_close() -> None:
+                    try:
+                        active_orchestrator.run_once()
+                    finally:
+                        active_orchestrator.close()
+
+                await asyncio.to_thread(_run_sync_and_close)
+
+                await _deliver_sync_status(
+                    interaction,
+                    status_msg,
+                    "✅ Sync complete! Notifications sent for new GitHub events.",
+                    log=logger,
+                )
+            except Exception as exc:
+                logger.exception("Sync failed")
+                if orchestrator is not None:
+                    try:
+                        await asyncio.to_thread(orchestrator.close)
+                    except Exception:
+                        logger.debug(
+                            "Failed to close orchestrator after sync setup error",
+                            exc_info=True,
+                        )
+                await _deliver_sync_status(
+                    interaction,
+                    status_msg,
+                    f"❌ Sync failed: {exc}",
+                    log=logger,
+                )
+            except asyncio.CancelledError:
+                if orchestrator is not None:
                     orchestrator.close()
-
-            await asyncio.to_thread(_run_sync_and_close)
-
-            await status_msg.edit(
-                content="✅ Sync complete! Notifications sent for new GitHub events.",
-            )
-        except Exception as exc:
-            logger.exception("Sync failed")
-            err_text = f"❌ Sync failed: {exc}"
-            if status_msg is not None:
-                try:
-                    await status_msg.edit(content=err_text)
-                except Exception:
-                    await interaction.followup.send(err_text, ephemeral=True)
-            else:
-                await interaction.followup.send(err_text, ephemeral=True)
+                raise
 
     pr_channel_group = app_commands.Group(
         name=PR_CHANNEL_COMMAND,
@@ -2141,6 +2525,169 @@ def run_bot(config_path: str) -> None:
 
     tree.add_command(pr_channel_group, guild=discord.Object(id=guild_id))
 
+    ooo_group = app_commands.Group(
+        name=SLASH_CMD_OOO,
+        description="Manage your out-of-office availability for review routing",
+    )
+
+    @ooo_group.command(name="set", description="Mark yourself out of office for review assignments")
+    @app_commands.describe(
+        days="Number of days to stay out of office (1-90)",
+        until="End date or UTC timestamp (YYYY-MM-DD or ISO-8601)",
+        reason="Optional short note (max 120 chars)",
+    )
+    async def ooo_set_cmd(
+        interaction: discord.Interaction,
+        days: app_commands.Range[int, 1, 90] | None = None,
+        until: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            unavailable_until = parse_ooo_duration(days=days, until=until)
+            clean_reason = sanitize_ooo_reason(reason)
+        except ValueError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+            return
+
+        discord_id = str(interaction.user.id)
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, discord_id)
+        if not github_user:
+            await interaction.followup.send(
+                "❌ Link and verify your GitHub account with `/link` and `/verify-link` before setting out-of-office status.",
+                ephemeral=True,
+            )
+            return
+        record = await asyncio.to_thread(
+            storage.set_contributor_ooo,
+            discord_id,
+            github_user,
+            unavailable_until,
+            clean_reason,
+        )
+        audit_warning = ""
+        append_audit = getattr(storage, "append_audit_event", None)
+        if callable(append_audit):
+            try:
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": discord_id,
+                        "event_type": "contributor_ooo_set",
+                        "context": {
+                            "github_user": github_user,
+                            "unavailable_until": record["unavailable_until"],
+                            "reason": clean_reason,
+                        },
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to append audit event for /ooo set",
+                    extra={"discord_user_id": discord_id},
+                    exc_info=True,
+                )
+                audit_warning = "\n⚠️ Note: audit log write failed."
+        routing_enabled = bool(
+            getattr(getattr(config, "assignments", None), "workload_aware_review_routing", False)
+        )
+        routing_note = (
+            ""
+            if routing_enabled
+            else "\nℹ️ Note: your OOO window is saved, but automatic OOO exclusion during review routing is disabled (`assignments.workload_aware_review_routing` is `false`)."
+        )
+        await interaction.followup.send(
+            f"✅ {format_ooo_status_message(record)}{routing_note}{audit_warning}", ephemeral=True
+        )
+
+    @ooo_group.command(name="clear", description="Clear out-of-office status (maintainers can pass a user)")
+    @app_commands.describe(user="Optional contributor whose OOO window to clear (maintainers/admins only)")
+    async def ooo_clear_cmd(
+        interaction: discord.Interaction, user: discord.Member | None = None
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        actor_id = str(interaction.user.id)
+        target_id = str(user.id) if user is not None else actor_id
+        if target_id != actor_id:
+            perms = getattr(interaction.user, "guild_permissions", None)
+            if not (perms and (perms.administrator or perms.manage_guild)):
+                await interaction.response.send_message(
+                    "❌ Only maintainers/admins can clear another contributor's out-of-office status.",
+                    ephemeral=True,
+                )
+                return
+        await interaction.response.defer(ephemeral=True)
+        cleared = await asyncio.to_thread(storage.clear_contributor_ooo, target_id)
+        if cleared:
+            audit_warning = ""
+            append_audit = getattr(storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    await asyncio.to_thread(
+                        append_audit,
+                        {
+                            "actor_type": "discord_user",
+                            "actor_id": actor_id,
+                            "event_type": "contributor_ooo_cleared",
+                            "context": {"target_discord_user_id": target_id},
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to append audit event for /ooo clear",
+                        extra={"discord_user_id": target_id},
+                        exc_info=True,
+                    )
+                    audit_warning = "\n⚠️ Note: audit log write failed."
+            target_label = f"<@{target_id}>'s" if target_id != actor_id else "your"
+            await interaction.followup.send(
+                f"✅ Cleared {target_label} out-of-office status.{audit_warning}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "No active out-of-office window found.", ephemeral=True
+            )
+
+    @ooo_group.command(name="status", description="Check your current out-of-office status")
+    async def ooo_status_cmd(interaction: discord.Interaction) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        record = await asyncio.to_thread(storage.get_contributor_ooo, str(interaction.user.id))
+        routing_enabled = bool(
+            getattr(getattr(config, "assignments", None), "workload_aware_review_routing", False)
+        )
+        routing_note = (
+            ""
+            if (record is None or routing_enabled)
+            else "\nℹ️ Note: your OOO window is saved, but automatic OOO exclusion during review routing is disabled (`assignments.workload_aware_review_routing` is `false`)."
+        )
+        await interaction.followup.send(
+            f"{format_ooo_status_message(record)}{routing_note}", ephemeral=True
+        )
+
+    tree.add_command(ooo_group, guild=discord.Object(id=guild_id))
+
     dynamic_repos_cache: list[str] = []
     dynamic_repos_last_fetched: datetime | None = None
     dynamic_issues_cache: dict[str, list[dict]] = {}
@@ -2289,6 +2836,12 @@ def run_bot(config_path: str) -> None:
             )
             return
 
+        policy = _github_mutation_policy(config)
+        mode_msg = _github_mode_blocked_message(policy)
+        if mode_msg:
+            await interaction.response.send_message(mode_msg, ephemeral=True)
+            return
+
         await interaction.response.defer(ephemeral=True)
         
         assignees = []
@@ -2301,15 +2854,22 @@ def run_bot(config_path: str) -> None:
                 seen_discord_ids.add(candidate_id)
                 assignees.append(candidate)
 
-        github_assignees = []
-        for assignee in assignees:
-            github_username = resolve_discord_to_github(storage, str(assignee.id))
-            if not github_username:
-                await interaction.followup.send(
-                    f"❌ User <@{assignee.id}> has not linked their GitHub account.", ephemeral=True
-                )
-                return
-            github_assignees.append(github_username)
+        def _resolve_assign_targets() -> tuple[list[str], int | None]:
+            resolved: list[str] = []
+            for assignee in assignees:
+                gh_name = resolve_discord_to_github(storage, str(assignee.id))
+                if not gh_name:
+                    return [], assignee.id
+                resolved.append(gh_name)
+            return resolved, None
+
+        github_assignees, unlinked_assignee_id = await asyncio.to_thread(_resolve_assign_targets)
+        if unlinked_assignee_id is not None:
+            await interaction.followup.send(
+                f"❌ User <@{unlinked_assignee_id}> has not linked their GitHub account.",
+                ephemeral=True,
+            )
+            return
 
         owner = getattr(config.github, "org", "")
         if not owner:
@@ -2366,6 +2926,7 @@ def run_bot(config_path: str) -> None:
             discord_ids=[str(a.id) for a in assignees],
             initial_github_assignees=github_assignees,
             requester_id=interaction.user.id,
+            policy=policy,
         )
         await interaction.followup.send(embed=discord.Embed.from_dict(embed_dict), view=view, ephemeral=True)
 
@@ -2407,13 +2968,19 @@ def run_bot(config_path: str) -> None:
         discord_user_id = str(interaction.user.id)
         
         # 1. Verify user
+        from ghdcbot.core.modes import MutationPolicy
         from ghdcbot.engine.issue_creation import (
+            _github_web_origin,
+            build_created_issue_event,
             build_issue_created_embed,
             format_issue_creation_audit_context,
             validate_issue_params,
         )
+        from ghdcbot.engine.notifications import send_issue_opened_channel_notification
         
-        github_username = resolve_discord_to_github(storage, discord_user_id)
+        github_username = await asyncio.to_thread(
+            resolve_discord_to_github, storage, discord_user_id
+        )
         if not github_username:
             await interaction.followup.send(
                 "❌ You must link your GitHub account first. Use `/link` and `/verify-link`.",
@@ -2421,18 +2988,25 @@ def run_bot(config_path: str) -> None:
             )
             return
             
-        # 2. Check write permissions
+        # 2. Check write permissions and runtime mode
         if not getattr(config.github.permissions, "write", False):
             await interaction.followup.send(
                 "❌ GitHub write permissions are not enabled. Ask an admin to set `github.permissions.write: true` in config.",
                 ephemeral=True,
             )
             return
+
+        policy = _github_mutation_policy(config)
+        mode_msg = _github_mode_blocked_message(policy)
+        if mode_msg:
+            await interaction.followup.send(mode_msg, ephemeral=True)
+            return
             
         # 3. Validate inputs
+        org = (getattr(config.github, "org", "") or "").strip()
         repo = repo.strip()
         title = title.strip()
-        ok, err_msg = validate_issue_params(title, repo, config.github.org)
+        ok, err_msg = validate_issue_params(title, repo, org)
         if not ok:
             await interaction.followup.send(f"❌ {err_msg}", ephemeral=True)
             return
@@ -2450,7 +3024,7 @@ def run_bot(config_path: str) -> None:
         
         issue_data = await asyncio.to_thread(
             github_adapter.create_issue,
-            config.github.org,
+            org,
             repo,
             title,
             description,
@@ -2467,10 +3041,11 @@ def run_bot(config_path: str) -> None:
         # 5. Build embed
         embed_dict = build_issue_created_embed(
             issue_data,
-            config.github.org,
+            org,
             repo,
             github_username,
             discord_user_id,
+            api_base=getattr(config.github, "api_base", None),
         )
         embed = discord.Embed.from_dict(embed_dict)
         
@@ -2478,19 +3053,78 @@ def run_bot(config_path: str) -> None:
         append_audit = getattr(storage, "append_audit_event", None)
         if callable(append_audit):
             ctx = format_issue_creation_audit_context(
-                config.github.org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
+                org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
             )
             try:
-                append_audit({
-                    "actor_type": "discord_user",
-                    "actor_id": discord_user_id,
-                    "event_type": "issue_created",
-                    "context": ctx,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                })
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": discord_user_id,
+                        "event_type": "issue_created",
+                        "context": ctx,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    },
+                )
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
-            
+
+        # 7. Post announcement embed to repo-mapped Discord channel and track for lifecycle edits
+        issue_event = build_created_issue_event(
+            issue_data,
+            repo,
+            github_username,
+            fallback_title=title,
+            fallback_labels=label_list,
+        )
+        if issue_event is not None:
+            pr_open_channels = getattr(config.discord, "pr_open_channels", None) or {}
+            notif_config = getattr(config.discord, "notifications", None)
+            if (
+                pr_open_channels
+                and notif_config
+                and notif_config.enabled
+                and getattr(notif_config, "issue_opened", False)
+            ):
+                channel_policy = MutationPolicy(
+                    mode=config.runtime.mode,
+                    github_write_allowed=config.github.permissions.write,
+                    discord_write_allowed=config.discord.permissions.write,
+                )
+                web_origin = _github_web_origin(getattr(config.github, "api_base", None))
+                try:
+                    posted = await asyncio.to_thread(
+                        send_issue_opened_channel_notification,
+                        issue_event,
+                        storage,
+                        discord_reader,
+                        channel_policy,
+                        notif_config,
+                        pr_open_channels,
+                        org,
+                        github_web_origin=web_origin,
+                    )
+                    if not posted:
+                        logger.info(
+                            "Skipped channel announcement for /create-issue (repo=%s, issue=#%s, notifications_enabled=%s, mapped_repos=%s)",
+                            repo,
+                            issue_data.get("number"),
+                            notif_config.enabled,
+                            list(pr_open_channels.keys()),
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to post created issue announcement to Discord channel",
+                        exc_info=e,
+                    )
+            else:
+                logger.info(
+                    "Skipped channel announcement for /create-issue (repo=%s): pr_open_channels=%s, notifications_enabled=%s",
+                    repo,
+                    bool(pr_open_channels),
+                    bool(notif_config and notif_config.enabled),
+                )
+
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @create_issue_cmd.autocomplete("repo")
@@ -2507,7 +3141,9 @@ def run_bot(config_path: str) -> None:
             return []
             
         # Check identity
-        github_username = resolve_discord_to_github(storage, discord_user_id)
+        github_username = await asyncio.to_thread(
+            resolve_discord_to_github, storage, discord_user_id
+        )
         if not github_username:
             return []
             
